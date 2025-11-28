@@ -40,7 +40,7 @@ static CGFloat const kKCMouseVisualizerRadius = 22.0;
 
 @interface KCMouseVisualizerWindow : NSWindow
 
-- (void)updateWithMouseEvent:(KCMouseEvent *)event;
+- (void)updateWithMouseEvent:(KCMouseEvent *)event isContinuousMode:(BOOL)isContinuousMode;
 
 @end
 
@@ -50,6 +50,7 @@ static CGFloat const kKCMouseVisualizerRadius = 22.0;
 
 @property (nonatomic, strong) NSArray<NSString *> *mouseDisplayOptionNames;
 @property (nonatomic, strong) KCMouseVisualizerWindow *window;
+@property (nonatomic, strong) id mouseMovedMonitor;
 
 @end
 
@@ -67,7 +68,8 @@ static NSString *kKCMouseVisualizerDisplayOptionKey = @"mouse.displayOption";
     _mouseDisplayOptionNames = @[@"None",
             @"With Mouse Pointer",
             @"With Current Visualizer",
-            @"With Pointer and Visualizer"
+            @"With Pointer and Visualizer",
+            @"Continuous Spotlight"
     ];
 
     self.selectedMouseDisplayOptionIndex = [NSUserDefaults.standardUserDefaults integerForKey:kKCMouseVisualizerDisplayOptionKey];
@@ -77,6 +79,7 @@ static NSString *kKCMouseVisualizerDisplayOptionKey = @"mouse.displayOption";
 
 - (void)dealloc {
     [self releaseWindow];
+    [self stopMouseMovedMonitoring];
 }
 
 - (void)createWindow {
@@ -101,14 +104,50 @@ static NSString *kKCMouseVisualizerDisplayOptionKey = @"mouse.displayOption";
     || mouseEvent.type == NSEventTypeOtherMouseUp;
 }
 
-- (void)noteMouseEvent:(KCMouseEvent *)mouseEvent {
-    // Options 1 & 3 include displaying the mouse click in the mouse visualizer. MouseUp should always be sent for consistency.
-    if (self.selectedMouseDisplayOptionIndex == 1 || self.selectedMouseDisplayOptionIndex == 3 || [self isMouseUp:mouseEvent]) {
-        [_window updateWithMouseEvent:mouseEvent];
+- (void)startMouseMovedMonitoring {
+    if (_mouseMovedMonitor != nil) {
+        return; // Already monitoring
     }
 
-    // Options 2 & 3 include displaying mouse events in the keystroke visualizer.
-    if (self.selectedMouseDisplayOptionIndex >= 2) {
+    __weak typeof(self) weakSelf = self;
+    _mouseMovedMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved
+                                                                handler:^(NSEvent *event) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) {
+            KCMouseEvent *mouseEvent = [KCMouseEvent eventWithNSEvent:event];
+            [strongSelf.window updateWithMouseEvent:mouseEvent isContinuousMode:YES];
+        }
+    }];
+}
+
+- (void)stopMouseMovedMonitoring {
+    if (_mouseMovedMonitor) {
+        [NSEvent removeMonitor:_mouseMovedMonitor];
+        _mouseMovedMonitor = nil;
+    }
+}
+
+- (BOOL)isContinuousSpotlightMode {
+    return [self.currentMouseDisplayOptionName isEqualToString:@"Continuous Spotlight"];
+}
+
+- (void)noteMouseEvent:(KCMouseEvent *)mouseEvent {
+    BOOL isContinuous = [self isContinuousSpotlightMode];
+
+    // In continuous mode, handle all events in the window
+    if (isContinuous) {
+        [_window updateWithMouseEvent:mouseEvent isContinuousMode:YES];
+    }
+    // Options 1 & 3: show clicks only (MouseUp should always be sent for consistency)
+    else if (self.selectedMouseDisplayOptionIndex == 1 ||
+             self.selectedMouseDisplayOptionIndex == 3 ||
+             [self isMouseUp:mouseEvent]) {
+        [_window updateWithMouseEvent:mouseEvent isContinuousMode:NO];
+    }
+
+    // Options 2 & 3 include displaying mouse events in the keystroke visualizer
+    if (self.selectedMouseDisplayOptionIndex == 2 ||
+        self.selectedMouseDisplayOptionIndex == 3) {
         [self.delegate mouseEventVisualizer:self didNoteMouseEvent:mouseEvent];
     }
 }
@@ -137,11 +176,23 @@ static NSString *kKCMouseVisualizerDisplayOptionKey = @"mouse.displayOption";
 }
 
 - (void)selectedMouseDisplayOptionDidChange:(NSInteger)selectedMouseDisplayOptionIndex {
-    // if NONE or delegate-only then release the _window
+    BOOL isContinuous = [self isContinuousSpotlightMode];
+
+    // if NONE then release the window and stop monitoring
     if (selectedMouseDisplayOptionIndex == 0) {
         [self releaseWindow];
-    } else if (_window == nil) {
-        [self createWindow];
+        [self stopMouseMovedMonitoring];
+    } else {
+        if (_window == nil) {
+            [self createWindow];
+        }
+
+        // Start/stop mouse tracking based on mode
+        if (isContinuous) {
+            [self startMouseMovedMonitoring];
+        } else {
+            [self stopMouseMovedMonitoring];
+        }
     }
 }
 
@@ -153,6 +204,7 @@ static NSString *kKCMouseVisualizerDisplayOptionKey = @"mouse.displayOption";
 
 @property (nonatomic, strong) CAShapeLayer *circle;
 @property (nonatomic, strong) CABasicAnimation *animation;
+@property (nonatomic, assign) BOOL isInClickedState;
 
 @end
 
@@ -187,67 +239,128 @@ static NSString *kKCMouseVisualizerDisplayOptionKey = @"mouse.displayOption";
     }
 }
 
-- (void)updateWithMouseEvent:(KCMouseEvent *)event {
+- (void)updateWithMouseEvent:(KCMouseEvent *)event isContinuousMode:(BOOL)isContinuousMode {
     if (!self.circle) {
-        self.circle = [CAShapeLayer layer];
+        [self createCircleLayer];
+    }
 
-        CGFloat diameter = 2 * kKCMouseVisualizerRadius;
-        CGFloat lineWidth = 2.0;
-        NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(lineWidth, lineWidth, diameter - 2 * lineWidth, diameter - 2 * lineWidth)
-                                                             xRadius:kKCMouseVisualizerRadius
-                                                             yRadius:kKCMouseVisualizerRadius];
-        CGMutablePathRef pathRef = [self newCGPathWithBezierPath:path];
-        self.circle.path = pathRef;
-        CGPathRelease(pathRef);
-
-        NSColor *bezelColor = [[NSUserDefaults standardUserDefaults] colorForKey:@"default.bezelColor"];
-        self.circle.strokeColor = bezelColor.CGColor;
-
-        self.circle.fillColor = NSColor.clearColor.CGColor;
-        self.circle.lineWidth = lineWidth;
-        self.circle.opacity = 0.0;
-
-        [self.contentView.layer addSublayer:self.circle];
+    // Update position for all movement events
+    if (event.type == NSEventTypeMouseMoved ||
+        event.type == NSEventTypeLeftMouseDragged ||
+        event.type == NSEventTypeRightMouseDragged ||
+        event.type == NSEventTypeOtherMouseDragged ||
+        event.type == NSEventTypeLeftMouseDown ||
+        event.type == NSEventTypeRightMouseDown ||
+        event.type == NSEventTypeOtherMouseDown) {
+        NSPoint origin = NSMakePoint(event.locationInWindow.x - kKCMouseVisualizerRadius,
+                                    event.locationInWindow.y - kKCMouseVisualizerRadius);
+        [self setFrameOrigin:origin];
     }
 
     switch (event.type) {
+        case NSEventTypeMouseMoved: {
+            // Only relevant in continuous mode
+            if (isContinuousMode && !self.isInClickedState) {
+                [self setHoverState];
+            }
+            break;
+        }
+
         case NSEventTypeLeftMouseDown:
         case NSEventTypeRightMouseDown:
         case NSEventTypeOtherMouseDown: {
-            self.circle.opacity = 1.0;
-
-            if (self.animation == nil) {
-                self.animation = [CABasicAnimation animationWithKeyPath:@"opacity"];
-                self.animation.fromValue = @1.0;
-                self.animation.toValue = @0.0;
-            }
-            // fall through
+            self.isInClickedState = YES;
+            [self setClickedState];
+            break;
         }
+
         case NSEventTypeLeftMouseDragged:
         case NSEventTypeRightMouseDragged:
         case NSEventTypeOtherMouseDragged: {
-            NSPoint origin = NSMakePoint(event.locationInWindow.x - kKCMouseVisualizerRadius,
-                                         event.locationInWindow.y - kKCMouseVisualizerRadius);
-            [self setFrameOrigin:origin];
-
+            // Position already updated above
             break;
         }
 
         case NSEventTypeLeftMouseUp:
         case NSEventTypeRightMouseUp:
         case NSEventTypeOtherMouseUp: {
-            if (self.animation) {
-                [self.circle addAnimation:self.animation forKey:@"opacityAnimation"];
-                self.animation = nil;
-            }
-            self.circle.opacity = 0.0;
+            self.isInClickedState = NO;
 
+            if (isContinuousMode) {
+                // Return to hover state
+                [self setHoverState];
+            } else {
+                // Traditional fade-out
+                [self fadeOut];
+            }
             break;
         }
 
         default:
             break;
     }
+}
+
+- (void)createCircleLayer {
+    self.circle = [CAShapeLayer layer];
+
+    CGFloat diameter = 2 * kKCMouseVisualizerRadius;
+    CGFloat lineWidth = 2.0;
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(lineWidth, lineWidth, diameter - 2 * lineWidth, diameter - 2 * lineWidth)
+                                                         xRadius:kKCMouseVisualizerRadius
+                                                         yRadius:kKCMouseVisualizerRadius];
+    CGMutablePathRef pathRef = [self newCGPathWithBezierPath:path];
+    self.circle.path = pathRef;
+    CGPathRelease(pathRef);
+
+    NSColor *bezelColor = [[NSUserDefaults standardUserDefaults] colorForKey:@"default.bezelColor"];
+    self.circle.strokeColor = bezelColor.CGColor;
+    self.circle.fillColor = CGColorCreateCopyWithAlpha(bezelColor.CGColor, 0.0);
+    self.circle.lineWidth = lineWidth;
+    self.circle.opacity = 0.0;
+
+    [self.contentView.layer addSublayer:self.circle];
+}
+
+- (void)setHoverState {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+
+    self.circle.opacity = 0.6;
+
+    // Transparent fill for hover state
+    NSColor *bezelColor = [[NSUserDefaults standardUserDefaults] colorForKey:@"default.bezelColor"];
+    CGColorRef clearFill = CGColorCreateCopyWithAlpha(bezelColor.CGColor, 0.0);
+    self.circle.fillColor = clearFill;
+    CGColorRelease(clearFill);
+
+    [CATransaction commit];
+}
+
+- (void)setClickedState {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+
+    self.circle.opacity = 1.0;
+
+    // Semi-transparent fill for clicked state
+    NSColor *bezelColor = [[NSUserDefaults standardUserDefaults] colorForKey:@"default.bezelColor"];
+    CGColorRef filledState = CGColorCreateCopyWithAlpha(bezelColor.CGColor, 0.25);
+    self.circle.fillColor = filledState;
+    CGColorRelease(filledState);
+
+    [CATransaction commit];
+}
+
+- (void)fadeOut {
+    if (self.animation == nil) {
+        self.animation = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        self.animation.fromValue = @1.0;
+        self.animation.toValue = @0.0;
+    }
+    [self.circle addAnimation:self.animation forKey:@"opacityAnimation"];
+    self.animation = nil;
+    self.circle.opacity = 0.0;
 }
 
 - (CGMutablePathRef)newCGPathWithBezierPath:(NSBezierPath *)path {
